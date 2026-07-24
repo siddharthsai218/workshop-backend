@@ -1,0 +1,37 @@
+[
+  {
+    "id": 1,
+    "question": "What is the capital of France?",
+    "options": ["London", "Berlin", "Paris", "Madrid"],
+    "correct_answer": "Paris",
+    "time_limit": 15
+  },
+  {
+    "id": 2,
+    "question": "Which planet is known as the Red Planet?",
+    "options": ["Venus", "Mars", "Jupiter", "Saturn"],
+    "correct_answer": "Mars",
+    "time_limit": 15
+  },
+  {
+    "id": 3,
+    "question": "What is 2 + 2?",
+    "options": ["3", "4", "5", "22"],
+    "correct_answer": "4",
+    "time_limit": 10
+  },
+  {
+    "id": 4,
+    "question": "Which programming language is known for its snake logo?",
+    "options": ["Java", "C++", "Python", "Ruby"],
+    "correct_answer": "Python",
+    "time_limit": 12
+  },
+  {
+    "id": 5,
+    "question": "How many continents are there on Earth?",
+    "options": ["5", "6", "7", "8"],
+    "correct_answer": "7",
+    "time_limit": 10
+  }
+]
