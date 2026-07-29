@@ -1,11 +1,10 @@
 import html
 import math
-import os
 
 import requests
 from flask import Flask, jsonify, request
 
-from models import Answer, GameState, Player, Question, db
+from models import Session, User, db
 
 app = Flask(__name__)
 
@@ -14,257 +13,144 @@ app.config["SQLALCHEMY_TRACK_MODIFICATIONS"] = False
 
 db.init_app(app)
 
-TRIVIA_API_URL = "https://opentdb.com/api.php?amount=5&type=multiple"
-DEFAULT_TIME_LIMIT = 15
-
-
-def get_game_state():
-    state = GameState.query.first()
-    if state is None:
-        state = GameState(status="waiting", current_question_index=0)
-        db.session.add(state)
-        db.session.commit()
-    return state
-
-
-def fetch_questions():
-    resp = requests.get(TRIVIA_API_URL)
-    resp.raise_for_status()
-    data = resp.json()
-
-    if data["response_code"] != 0:
-        raise RuntimeError(f"Trivia API error: response_code={data['response_code']}")
-
-    Question.query.delete()
-
-    for i, q in enumerate(data["results"]):
-        correct = html.unescape(q["correct_answer"])
-        incorrect = [html.unescape(a) for a in q["incorrect_answers"]]
-
-        options = [correct] + incorrect
-        options.sort()
-
-        question = Question(
-            id=i + 1,
-            question_text=html.unescape(q["question"]),
-            options=options,
-            correct_answer=correct,
-            time_limit=DEFAULT_TIME_LIMIT,
-        )
-        db.session.add(question)
-
-    db.session.commit()
+TRIVIA_URL = "https://opentdb.com/api.php?amount=5&type=multiple"
+TIME_LIMIT = 15
 
 
 # ---------------------------------------------------------------------------
-# 1. POST /join — a player joins the lobby
+# POST /start
 # ---------------------------------------------------------------------------
-@app.route("/join", methods=["POST"])
-def join():
+@app.route("/start", methods=["POST"])
+def start():
     data = request.get_json()
-    name = data.get("name", "").strip()
+    username = data.get("username", "").strip()
+    if not username:
+        return jsonify({"error": "Username is required"}), 400
 
-    if not name:
-        return jsonify({"error": "Name is required"}), 400
+    user = User.query.filter_by(username=username).first()
+    if user is None:
+        user = User(username=username)
+        db.session.add(user)
+        db.session.commit()
 
-    state = get_game_state()
-    if state.status != "waiting":
-        return jsonify({"error": "Game already started"}), 400
-
-    if Player.query.filter_by(name=name).first() is not None:
-        return jsonify({"error": "Name already taken"}), 400
-
-    player = Player(name=name)
-    db.session.add(player)
-    db.session.commit()
-
-    return jsonify({"id": player.id, "name": player.name}), 201
-
-
-# ---------------------------------------------------------------------------
-# 2. GET /game/state — returns current game state
-# ---------------------------------------------------------------------------
-@app.route("/game/state", methods=["GET"])
-def game_state():
-    state = get_game_state()
-    return jsonify(state.to_dict())
-
-
-# ---------------------------------------------------------------------------
-# 3. POST /admin/start — fetches questions from Open Trivia DB and starts
-# ---------------------------------------------------------------------------
-@app.route("/admin/start", methods=["POST"])
-def admin_start():
     try:
-        fetch_questions()
+        resp = requests.get(TRIVIA_URL, timeout=10)
+        resp.raise_for_status()
+        data = resp.json()
     except Exception as e:
         return jsonify({"error": f"Failed to fetch questions: {str(e)}"}), 500
 
-    total = Question.query.count()
-    if total == 0:
-        return jsonify({"error": "No questions fetched"}), 500
+    if data["response_code"] != 0 or not data["results"]:
+        return jsonify({"error": "No questions returned from API"}), 500
 
-    state = get_game_state()
-    state.status = "in_progress"
-    state.current_question_index = 0
+    questions = []
+    for i, q in enumerate(data["results"]):
+        correct = html.unescape(q["correct_answer"])
+        incorrect = [html.unescape(a) for a in q["incorrect_answers"]]
+        options = [correct] + incorrect
+        options.sort()
+        questions.append({
+            "id": i + 1,
+            "question": html.unescape(q["question"]),
+            "options": options,
+            "correct_answer": correct,
+            "time_limit": TIME_LIMIT,
+        })
+
+    session = Session(user_id=user.id, questions=questions)
+    db.session.add(session)
     db.session.commit()
 
-    return jsonify({"message": "Game started", "total_questions": total})
-
-
-# ---------------------------------------------------------------------------
-# 4. GET /question/current — returns the current question
-# ---------------------------------------------------------------------------
-@app.route("/question/current", methods=["GET"])
-def current_question():
-    state = get_game_state()
-    total = Question.query.count()
-
-    if state.status != "in_progress":
-        return jsonify({"error": "Game is not in progress"}), 400
-
-    if total == 0 or state.current_question_index >= total:
-        return jsonify({"error": "No more questions"}), 400
-
-    q = Question.query.filter_by(id=state.current_question_index + 1).first()
-    if q is None:
-        return jsonify({"error": "Question not found"}), 404
-
+    first = questions[0]
     return jsonify({
-        "id": q.id,
-        "question": q.question_text,
-        "options": q.options,
-        "correct_answer": q.correct_answer,
-        "time_limit": q.time_limit,
+        "session_id": session.id,
+        "username": user.username,
+        "score": user.score,
+        "total_questions": len(questions),
+        "question": {
+            "id": first["id"],
+            "question": first["question"],
+            "options": first["options"],
+            "time_limit": first["time_limit"],
+        },
     })
 
 
 # ---------------------------------------------------------------------------
-# 5. GET /questions — returns all questions
-# ---------------------------------------------------------------------------
-@app.route("/questions", methods=["GET"])
-def all_questions():
-    questions = Question.query.order_by(Question.id).all()
-    return jsonify([
-        {
-            "id": q.id,
-            "question": q.question_text,
-            "options": q.options,
-            "correct_answer": q.correct_answer,
-            "time_limit": q.time_limit,
-        }
-        for q in questions
-    ])
-
-
-# ---------------------------------------------------------------------------
-# 6. POST /answer — submit an answer
+# POST /answer
 # ---------------------------------------------------------------------------
 @app.route("/answer", methods=["POST"])
-def submit_answer():
+def answer():
     data = request.get_json()
-    player_id = data.get("player_id")
-    question_id = data.get("question_id")
-    selected_answer = data.get("selected_answer", "").strip()
-    answer_time = data.get("answer_time")
+    session_id = data.get("session_id")
+    selected_answer = data.get("answer", "").strip()
 
-    player = Player.query.get(player_id)
-    if player is None:
-        return jsonify({"error": "Player not found"}), 404
+    session = Session.query.get(session_id)
+    if session is None:
+        return jsonify({"error": "Invalid session_id"}), 404
 
-    if answer_time is None or not isinstance(answer_time, (int, float)):
-        return jsonify({"error": "answer_time must be a number (seconds)"}), 400
+    if not session.is_active:
+        return jsonify({"error": "Session already finished"}), 400
 
-    existing = Answer.query.filter_by(
-        player_id=player_id, question_id=question_id
-    ).first()
-    if existing is not None:
-        return jsonify({"error": "Already answered this question"}), 400
+    index = session.current_index
+    questions = session.questions
 
-    question = Question.query.get(question_id)
-    if question is None:
-        return jsonify({"error": "Invalid question_id"}), 400
+    if index >= len(questions):
+        return jsonify({"error": "No more questions"}), 400
 
-    is_correct = selected_answer == question.correct_answer
+    q = questions[index]
+    is_correct = selected_answer == q["correct_answer"]
+
+    answer_time = data.get("answer_time", q["time_limit"])
+    if not isinstance(answer_time, (int, float)):
+        answer_time = q["time_limit"]
 
     if is_correct:
-        base_points = 100
-        ratio = max(0, min(answer_time / question.time_limit, 1))
-        speed_bonus = math.floor((1 - ratio) * 50)
-        points_awarded = base_points + speed_bonus
+        ratio = max(0, min(answer_time / q["time_limit"], 1))
+        points = 100 + math.floor((1 - ratio) * 50)
     else:
-        points_awarded = 0
+        points = 0
 
-    answer = Answer(
-        player_id=player_id,
-        question_id=question_id,
-        selected_answer=selected_answer,
-        is_correct=is_correct,
-        answer_time=answer_time,
-        points_awarded=points_awarded,
-    )
-    db.session.add(answer)
+    user = User.query.get(session.user_id)
+    user.score += points
 
-    player.score += points_awarded
+    session.current_index = index + 1
+    finished = session.current_index >= len(session.questions)
+    if finished:
+        session.is_active = False
+
     db.session.commit()
 
-    return jsonify({
+    result = {
         "is_correct": is_correct,
-        "correct_answer": question.correct_answer,
-        "points_awarded": points_awarded,
-    })
+        "correct_answer": q["correct_answer"],
+        "points_awarded": points,
+        "total_score": user.score,
+        "finished": finished,
+    }
+
+    if not finished:
+        next_q = session.questions[session.current_index]
+        result["next_question"] = {
+            "id": next_q["id"],
+            "question": next_q["question"],
+            "options": next_q["options"],
+            "time_limit": next_q["time_limit"],
+        }
+
+    return jsonify(result)
 
 
 # ---------------------------------------------------------------------------
-# 7. POST /admin/next — advance to next question
-# ---------------------------------------------------------------------------
-@app.route("/admin/next", methods=["POST"])
-def admin_next():
-    state = get_game_state()
-    total = Question.query.count()
-
-    if state.status != "in_progress":
-        return jsonify({"error": "Game is not in progress"}), 400
-
-    next_index = state.current_question_index + 1
-
-    if next_index >= total:
-        state.status = "finished"
-        state.current_question_index = 0
-        db.session.commit()
-        return jsonify({"message": "Game finished! Check /leaderboard"})
-
-    state.current_question_index = next_index
-    db.session.commit()
-
-    return jsonify({
-        "message": "Advanced to next question",
-        "current_question_index": next_index,
-    })
-
-
-# ---------------------------------------------------------------------------
-# 8. GET /leaderboard — players sorted by score
+# GET /leaderboard
 # ---------------------------------------------------------------------------
 @app.route("/leaderboard", methods=["GET"])
 def leaderboard():
-    players = Player.query.order_by(Player.score.desc()).all()
-    return jsonify([p.to_dict() for p in players])
-
-
-# ---------------------------------------------------------------------------
-# 9. POST /admin/reset — wipe everything and restart
-# ---------------------------------------------------------------------------
-@app.route("/admin/reset", methods=["POST"])
-def admin_reset():
-    Answer.query.delete()
-    Player.query.delete()
-    Question.query.delete()
-    state = get_game_state()
-    state.status = "waiting"
-    state.current_question_index = 0
-    db.session.commit()
-    return jsonify({"message": "Game reset. Players can join again."})
+    users = User.query.order_by(User.score.desc()).all()
+    return jsonify([
+        {"id": u.id, "username": u.username, "score": u.score}
+        for u in users
+    ])
 
 
 @app.before_request
